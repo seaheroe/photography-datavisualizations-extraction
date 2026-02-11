@@ -1,7 +1,6 @@
 import os
 from pathlib import Path
 import pandas as pd
-import piexif
 from PIL import Image
 from PIL.ExifTags import TAGS
 import warnings
@@ -13,9 +12,9 @@ except ImportError:
 
 warnings.filterwarnings('ignore')
 
-# --- added: time/ETA helpers ---
 import time
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -76,77 +75,170 @@ class ProgressEstimator:
         )
 
 
-def extract_exif_from_file(file_path):
-    """Extract EXIF data from an image file (.ARW, .DNG, etc.)"""
-    exif_data = {}
-    exif_data['file_path'] = str(file_path)
-    exif_data['file_name'] = file_path.name
+# --- EXIF extraction tuning (faster + smaller output) ---
+# Keep this list aligned with what main.py/analysis actually uses.
+WANTED_EXIF_FIELDS = {
+    # Core camera + capture time
+    "Make",
+    "Model",
+    "DateTime",
+    "DateTimeOriginal",
+    "DateTimeDigitized",
 
+    # Exposure triangle + related
+    "ISOSpeedRatings",
+    "ExposureTime",
+    "FNumber",
+    "ApertureValue",
+    "ExposureBiasValue",
+    "FocalLength",
+    "Flash",
+
+    # Dimensions (often present for rendered formats; may be missing in some RAWs)
+    "PixelXDimension",
+    "PixelYDimension",
+    "ExifImageWidth",
+    "ExifImageHeight",
+}
+
+# Precompute piexif tag-id -> tag-name for each IFD once (avoids repeated dict lookups).
+PIEXIF_TAGNAME_BY_IFD = {}
+for _ifd in ("0th", "Exif", "GPS", "1st", "Interop"):
+    _m = {}
     try:
-        # Try piexif first (works best for raw files)
-        exif_dict = piexif.load(str(file_path))
-        for ifd_name in ("0th", "Exif", "GPS", "1st", "Interop"):
-            if ifd_name in exif_dict:
-                for tag in exif_dict[ifd_name]:
-                    tag_info = piexif.TAGS[ifd_name][tag]
-                    tag_name = tag_info["name"]
-                    # Handle both bytes and str
-                    if isinstance(tag_name, bytes):
-                        tag_name = tag_name.decode()
+        for _tag_id, _info in piexif.TAGS[_ifd].items():
+            _name = _info.get("name")
+            if isinstance(_name, bytes):
+                _name = _name.decode(errors="replace")
+            _m[_tag_id] = _name
+    except Exception:
+        _m = {}
+    PIEXIF_TAGNAME_BY_IFD[_ifd] = _m
 
-                    value = exif_dict[ifd_name][tag]
-                    try:
-                        exif_data[tag_name] = str(value)
-                    except:
-                        exif_data[tag_name] = "Unable to convert value"
-    except Exception as e1:
-        # If piexif fails, try PIL
+
+def extract_exif_from_file(file_path):
+    """Extract EXIF data from an image file (.ARW, .DNG, etc.) using rawpy for RAW and Pillow for raster."""
+    exif_data = {}
+    exif_data["file_path"] = str(file_path)
+    exif_data["file_name"] = file_path.name
+
+    # Ensure stable output columns for downstream compatibility
+    for k in WANTED_EXIF_FIELDS:
+        exif_data.setdefault(k, None)
+
+    suffix = (getattr(file_path, "suffix", "") or "").lower()
+    is_raster = suffix in {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".heic", ".heif"}
+    is_raw = suffix in {".arw", ".dng", ".nef", ".cr2", ".cr3", ".rw2", ".orf"}
+
+    def _maybe_store(tag_name, value):
+        if not tag_name or tag_name not in WANTED_EXIF_FIELDS:
+            return
+        if value is None:
+            return
         try:
-            image = Image.open(file_path)
-            exif_dict = image._getexif()
+            exif_data[tag_name] = str(value)
+        except Exception:
+            exif_data[tag_name] = "Unable to convert value"
 
-            if exif_dict:
-                for tag_id, value in exif_dict.items():
-                    tag_name = TAGS.get(tag_id, str(tag_id))
-                    try:
-                        exif_data[tag_name] = str(value)
-                    except:
-                        exif_data[tag_name] = "Unable to convert value"
-            else:
-                exif_data['error'] = "No EXIF data found"
-        except Exception as e2:
-            exif_data['error'] = str(e1)
+    def _store_exif_datetime(exif_key, epoch_seconds):
+        if exif_key not in WANTED_EXIF_FIELDS or not epoch_seconds:
+            return
+        try:
+            dt = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(int(epoch_seconds)))
+            exif_data[exif_key] = dt
+        except Exception:
+            pass
 
+    # RAW: rawpy only (hard drop of piexif)
+    if is_raw:
+        if not RAWPY_AVAILABLE:
+            exif_data["error"] = "rawpy not installed; cannot read RAW metadata"
+            return exif_data
+        try:
+            with rawpy.imread(str(file_path)) as raw:
+                md = raw.metadata
+
+                _maybe_store("Make", getattr(md, "camera_make", None))
+                _maybe_store("Model", getattr(md, "camera_model", None))
+                _maybe_store("ISOSpeedRatings", getattr(md, "iso_speed", None))
+                _maybe_store("ExposureTime", getattr(md, "shutter", None))
+                _maybe_store("FNumber", getattr(md, "aperture", None))
+                _maybe_store("FocalLength", getattr(md, "focal_len", None))
+
+                ts = getattr(md, "timestamp", None)
+                _store_exif_datetime("DateTimeOriginal", ts)
+                _store_exif_datetime("DateTimeDigitized", ts)
+                _store_exif_datetime("DateTime", ts)
+
+                # Dimensions without decoding the image
+                try:
+                    w = getattr(raw.sizes, "width", None)
+                    h = getattr(raw.sizes, "height", None)
+                    _maybe_store("PixelXDimension", w)
+                    _maybe_store("PixelYDimension", h)
+                    _maybe_store("ExifImageWidth", w)
+                    _maybe_store("ExifImageHeight", h)
+                except Exception:
+                    pass
+
+            return exif_data
+        except Exception as e_raw:
+            exif_data["error"] = str(e_raw)
+            return exif_data
+
+    # Raster: Pillow only
+    if is_raster:
+        try:
+            with Image.open(file_path) as image:
+                exif_dict = image.getexif()
+                if exif_dict:
+                    for tag_id, value in exif_dict.items():
+                        tag_name = TAGS.get(tag_id, str(tag_id))
+                        _maybe_store(tag_name, value)
+                else:
+                    exif_data["error"] = "No EXIF data found"
+            return exif_data
+        except Exception as e_raster:
+            exif_data["error"] = str(e_raster)
+            return exif_data
+
+    # Everything else: unsupported without piexif
+    exif_data["error"] = f"Unsupported file type for metadata extraction: {suffix or '<no extension>'}"
     return exif_data
 
 
-def crawl_and_extract_exif(root_path, output_csv=None):
+def crawl_and_extract_exif(
+    root_path,
+    output_csv=None,
+    max_workers=None,
+    progress_every=200,
+    hdd_mode=True,
+):
     """
     Crawl all folders in root_path and extract EXIF data from .ARW and .DNG files
 
-    Args:
-        root_path (str): Root directory to start crawling from
-        output_csv (str): Path to output CSV file. If None, uses root_path/exif_data.csv
-
-    Returns:
-        pd.DataFrame: DataFrame containing EXIF data for all files
+    HDD tuning:
+      - keep worker count low
+      - keep processing order stable
+      - avoid queueing all tasks at once
     """
     root_path = Path(root_path)
 
     if not root_path.exists():
         raise ValueError(f"Path does not exist: {root_path}")
 
-    # Find all .ARW and .DNG files
     image_files = list(root_path.rglob('*.ARW')) + list(root_path.rglob('*.DNG'))
-    print(f"Found {len(image_files)} image files in {root_path}.")
-    image_files += list(root_path.rglob('*.arw')) + list(root_path.rglob('*.dng'))
     print(f"Found {len(image_files)} image files in {root_path}.")
 
     if not image_files:
         print(f"No .ARW or .DNG files found in {root_path}")
         return pd.DataFrame()
 
-    # --- added: compute total size up-front and print it at the beginning ---
+    # --- added: sort to improve locality (reduces seek thrash on HDDs) ---
+    # Path sorting tends to group files in the same folders together.
+    image_files.sort(key=lambda p: str(p))
+
+    # --- existing code: compute total size up-front ---
     sizes = []
     total_bytes = 0
     for p in image_files:
@@ -165,35 +257,46 @@ def crawl_and_extract_exif(root_path, output_csv=None):
         f"{est.status_suffix()}"
     )
 
+    # --- changed: HDD-friendly default worker count ---
+    if max_workers is None:
+        if hdd_mode:
+            # HDD + large RAWs: keep this low to avoid seek thrash.
+            max_workers = 2
+        else:
+            cpu = os.cpu_count() or 4
+            max_workers = min(32, cpu + 4)
+
     exif_list = []
-    for i, file_path in enumerate(image_files, 1):
-        file_size = sizes[i - 1]
 
-        exif_dict = extract_exif_from_file(file_path)
-        exif_list.append(exif_dict)
+    def _task(idx_and_path):
+        idx, file_path = idx_and_path
+        return idx, file_path, extract_exif_from_file(file_path)
 
-        # --- added: advance estimator after work is done for this file ---
-        est.advance(file_size)
+    # --- changed: use executor.map (streaming) instead of submitting everything + as_completed ---
+    # This limits the amount of in-flight work and tends to behave better on HDDs.
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for completed, (idx, file_path, exif_dict) in enumerate(
+            pool.map(_task, enumerate(image_files), chunksize=1),
+            start=1,
+        ):
+            exif_list.append(exif_dict)
+            est.advance(sizes[idx])
 
-        # --- changed: include estimation after every progress print ---
-        if i % 100 == 0 or i == 1:
-            print(f"Processing [{i}/{len(image_files)}]: {file_path.name}{est.status_suffix()}")
+            if completed == 1 or (progress_every and completed % progress_every == 0):
+                print(f"Processing [{completed}/{len(image_files)}]: {file_path.name}{est.status_suffix()}")
 
     # Create DataFrame
     df = pd.DataFrame(exif_list)
 
-    # Reorder columns: file_path and file_name first
     cols = ['file_path', 'file_name'] + [col for col in df.columns if col not in ['file_path', 'file_name']]
     df = df[cols]
 
-    # Export to CSV
     if output_csv is None:
         output_csv = root_path / 'exif_data.csv'
 
     output_path = Path(output_csv)
     df.to_csv(output_path, index=False, encoding='utf-8')
 
-    # --- changed: add estimations after every print (these are prints too) ---
     print(f"\nExported {len(df)} files to: {output_path}{est.status_suffix()}")
     print(f"Total EXIF columns: {len(df.columns)}{est.status_suffix()}")
 
@@ -201,12 +304,10 @@ def crawl_and_extract_exif(root_path, output_csv=None):
 
 
 if __name__ == "__main__":
-    # Specify your root directory here
     ROOT_PATH = r"D:\Photos"
+    OUTPUT_CSV = None
 
-    # Optional: Specify output CSV path, or leave as None to use default
-    OUTPUT_CSV = None  # Will create exif_data.csv in ROOT_PATH
-
-    df = crawl_and_extract_exif(ROOT_PATH, OUTPUT_CSV)
+    # HDD-friendly defaults: hdd_mode=True and low worker count.
+    df = crawl_and_extract_exif(ROOT_PATH, OUTPUT_CSV, max_workers=None, progress_every=25, hdd_mode=True)
     print("\nFirst few rows of the dataframe:")
     print(df.head())
